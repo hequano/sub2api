@@ -31,10 +31,10 @@ func TestUpdateSettings_Cap_RejectsMultipleProviders(t *testing.T) {
 	})
 
 	rec := doUpdateSettings(t, h, map[string]any{
-		"cap_enabled":        true,
-		"cap_api_endpoint":   "https://cap.example.com",
-		"cap_site_key":       "site-key",
-		"cap_secret_key":     "secret-key",
+		"cap_enabled":      true,
+		"cap_api_endpoint": "https://cap.example.com",
+		"cap_site_key":     "site-key",
+		"cap_secret_key":   "secret-key",
 	}, nil)
 
 	require.Equal(t, http.StatusBadRequest, rec.Code)
