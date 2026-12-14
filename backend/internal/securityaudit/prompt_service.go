@@ -42,6 +42,7 @@ func NewPromptService(
 	enqueuer := NewEnqueuer(config, repo, payload, metrics)
 	evaluator := NewGuardEvaluator(scanner, repo, metrics)
 	runner := NewRunner(config, repo, payload, scanner, metrics)
+	enqueuer.notify = runner.Notify
 	return &PromptService{
 		config: config, repo: repo, payload: payload, scanner: scanner, metrics: metrics,
 		enqueuer: enqueuer, evaluator: evaluator, runner: runner, clock: realClock{},
@@ -111,11 +112,20 @@ func (s *PromptService) Enqueue(ctx context.Context, req Request) error {
 	if s == nil || s.enqueuer == nil || s.EffectiveMode() != ModeAsync {
 		return nil
 	}
-	// Record-only mode writes through before returning so it cannot lose rows to
-	// the optional AI pipeline's local concurrency slot, Redis, or worker queue.
-	// Coordinator still treats persistence errors as best-effort for availability.
-	if cfg, ok := s.config.Active(); ok && len(cfg.EnabledEndpoints()) == 0 {
-		return s.enqueuer.Enqueue(ctx, req.Clone())
+	// Enqueuer rechecks configuration before persistence. Check it here too so
+	// requests outside the audit scope never copy their potentially large body.
+	cfg, ok := s.config.Active()
+	if !ok || cfg.EffectiveMode() != ModeAsync {
+		return nil
+	}
+	if !cfg.IncludesGroup(req.GroupID) {
+		LogInfo(EventEnqueueSkipped, mergeLogFields(requestLogFields(req), map[string]any{"config_version": cfg.ConfigVersion, "status": "skipped", "error_code": "group_out_of_scope"}))
+		return nil
+	}
+	if len(cfg.EnabledEndpoints()) == 0 {
+		// Record-only persistence finishes before we return, so it can borrow
+		// the request without a body copy or an AI enqueue slot.
+		return s.enqueuer.Enqueue(ctx, req)
 	}
 	select {
 	case s.enqueueSlots <- struct{}{}:

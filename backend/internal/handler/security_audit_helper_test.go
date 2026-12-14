@@ -24,6 +24,22 @@ func TestPromptAuditUsageRequestIDMatchesUsageBillingCorrelation(t *testing.T) {
 	require.Equal(t, "client:client-request", promptAuditUsageRequestID(ctx))
 }
 
+func TestRunSecurityAuditKeepsUsageRequestIDAndBoundAccount(t *testing.T) {
+	engine := &handlerPromptEngine{mode: securityaudit.ModeAsync}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx := context.WithValue(context.Background(), ctxkey.ClientRequestID, "client-request")
+	c.Request = httptest.NewRequestWithContext(ctx, http.MethodGet, "/v1/responses", nil)
+	setOpsSelectedAccount(c, 101, "openai")
+
+	runSecurityAudit(c, nil, securityaudit.NewCoordinator(nil, engine), nil, nil,
+		middleware2.AuthSubject{UserID: 7}, "openai_responses", "gpt-test", []byte(`{"input":"hello"}`), "subsequent_turn")
+
+	_, _, requests := engine.snapshot()
+	require.Len(t, requests, 1)
+	require.Equal(t, "client:client-request", requests[0].RequestID)
+	require.Equal(t, int64(101), requests[0].AccountID)
+}
+
 func TestCachesSecurityAuditCompletionSkipsWebSocketStages(t *testing.T) {
 	require.True(t, cachesSecurityAuditCompletion("http"))
 	require.True(t, cachesSecurityAuditCompletion(""))

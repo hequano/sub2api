@@ -71,11 +71,19 @@ func TestPromptServiceStartReportsDependencyFailureWithoutPanic(t *testing.T) {
 func TestPromptServiceRecordOnlyWritesThroughWithoutBackgroundQueue(t *testing.T) {
 	cfg := asyncConfig()
 	cfg.Endpoints = nil
+	cfg.AllGroups = false
+	cfg.GroupIDs = []int64{7}
 	store := &fakeConfigStore{active: true, cfg: cfg}
 	repo := &fakeJobRepository{}
 	service := &PromptService{config: store, enqueuer: NewEnqueuer(store, repo, nil)}
 
-	require.NoError(t, service.Enqueue(context.Background(), asyncRequest()))
+	req := asyncRequest()
+	require.NoError(t, service.Enqueue(context.Background(), req))
+	require.Zero(t, repo.recordObservedCalls, "out-of-scope requests must not be recorded")
+
+	groupID := int64(7)
+	req.GroupID = &groupID
+	require.NoError(t, service.Enqueue(context.Background(), req))
 	require.Equal(t, 1, repo.recordObservedCalls)
 	require.Equal(t, "payload canary text", repo.recordObservedSnapshot.FullPrompt)
 }
