@@ -119,7 +119,14 @@ func TestEasyPayConfirmNotification(t *testing.T) {
 			body:        `<html>502 Bad Gateway</html>`,
 			status:      http.StatusBadGateway,
 			notifyTrade: "2026101600001",
-			wantErr:     "parse query",
+			wantErr:     "HTTP 502",
+		},
+		{
+			name:        "HTTP error cannot confirm even with a paid JSON body",
+			body:        `{"code":1,"status":1,"money":"10.00"}`,
+			status:      http.StatusBadGateway,
+			notifyTrade: "2026101600001",
+			wantErr:     "HTTP 502",
 		},
 	}
 	for _, tt := range tests {

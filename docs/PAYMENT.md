@@ -120,6 +120,10 @@ Compatible with any payment service that implements the EasyPay protocol.
 | **Alipay Channel ID** | Specify Alipay channel (optional) | No |
 | **WeChat Channel ID** | Specify WeChat channel (optional) | No |
 
+For EZFPY, set the API base URL to `https://ezfpy.cn`. The [order lookup](https://ezfpy.cn/doc/findorder) requires no merchant key and returns no merchant ID. The gateway trade number must match the one received at checkout creation or in a verified notification. If a hosted checkout callback never arrived, resend the original notification from the provider dashboard.
+
+Reconciliation also checks cancelled or expired EasyPay orders created within the last seven days that have a `PAYMENT_UPSTREAM_UNCONFIRMED` entry. It recovers the original order only when the provider confirms payment and the order number, trade number and amount match. Check for `COMPLETED` in the order details.
+
 ### Alipay (Direct)
 
 Direct integration with Alipay Open Platform. Mobile flows return an Alipay WAP/app redirect URL. Desktop flows prefer Face-to-Face Precreate QR payloads; if the merchant has not enabled that product, the provider falls back to Computer Website Pay and also returns the cashier URL so the frontend can render a QR code or open the hosted checkout page directly.

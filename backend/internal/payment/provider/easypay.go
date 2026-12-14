@@ -91,7 +91,7 @@ func normalizeEasyPayAPIBase(apiBase string) string {
 func trimEasyPayEndpointPath(path string) string {
 	path = strings.TrimRight(strings.TrimSpace(path), "/")
 	lower := strings.ToLower(path)
-	for _, endpoint := range []string{"/submit.php", "/mapi.php", "/api.php"} {
+	for _, endpoint := range []string{"/submit.php", "/mapi.php", "/api.php", "/api/findorder"} {
 		if strings.HasSuffix(lower, endpoint) {
 			return strings.TrimRight(path[:len(path)-len(endpoint)], "/")
 		}
@@ -318,22 +318,34 @@ func (e *EasyPay) QueryOrder(ctx context.Context, tradeNo string) (*payment.Quer
 	}
 	amount, _ := strconv.ParseFloat(result.money, 64)
 	return &payment.QueryOrderResponse{
-		TradeNo:  responseTradeNo,
-		Status:   result.status,
-		Amount:   amount,
-		Metadata: e.MerchantIdentityMetadata(),
+		TradeNo:              responseTradeNo,
+		Status:               result.status,
+		Amount:               amount,
+		Metadata:             e.MerchantIdentityMetadata(),
+		RequiresTradeNoMatch: result.publicLookup,
 	}, nil
 }
 
-// easyPayQueryResult is the normalized api.php?act=order answer. tradeNo is
+// easyPayQueryResult is the normalized order query answer. tradeNo is
 // the upstream trade number exactly as returned (empty when absent).
 type easyPayQueryResult struct {
-	status  string
-	money   string
-	tradeNo string
+	status       string
+	money        string
+	tradeNo      string
+	publicLookup bool
 }
 
 func (e *EasyPay) queryOrder(ctx context.Context, outTradeNo string) (*easyPayQueryResult, error) {
+	base := e.apiBase()
+	if u, err := url.Parse(base); err == nil {
+		switch strings.ToLower(u.Hostname()) {
+		case "ezfpy.cn", "www.ezfpy.cn":
+			if u.Scheme != "https" {
+				return nil, errors.New("ezfpy order lookup requires HTTPS")
+			}
+			return e.queryEZFPYOrder(ctx, outTradeNo)
+		}
+	}
 	params := map[string]string{
 		"act": "order", "pid": e.config["pid"],
 		"key": e.config["pkey"], "out_trade_no": outTradeNo,
@@ -345,7 +357,7 @@ func (e *EasyPay) queryOrder(ctx context.Context, outTradeNo string) (*easyPayQu
 	for k, v := range params {
 		query.Set(k, v)
 	}
-	body, err := e.post(ctx, e.apiBase()+"/api.php?"+query.Encode(), params)
+	body, httpStatus, err := e.postRaw(ctx, base+"/api.php?"+query.Encode(), params)
 	if err != nil {
 		// The request URL carries the merchant key; never let it reach logs
 		// or audit records through *url.Error.
@@ -354,6 +366,9 @@ func (e *EasyPay) queryOrder(ctx context.Context, outTradeNo string) (*easyPayQu
 			err = urlErr.Err
 		}
 		return nil, fmt.Errorf("easypay query: %w", err)
+	}
+	if httpStatus < http.StatusOK || httpStatus >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("easypay query /api.php: HTTP %d", httpStatus)
 	}
 	// Scalars are decoded leniently: PHP deployments commonly serialize
 	// integer columns as strings ("status":"1").
@@ -371,7 +386,7 @@ func (e *EasyPay) queryOrder(ctx context.Context, outTradeNo string) (*easyPayQu
 		Data easyPayQueryData `json:"data"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return nil, fmt.Errorf("easypay parse query: %w", err)
+		return nil, fmt.Errorf("easypay parse query /api.php (HTTP %d): %w", httpStatus, err)
 	}
 	// An explicit failure code wins over any paid-looking status field that
 	// may accompany it.
@@ -410,6 +425,54 @@ func (e *EasyPay) queryOrder(ctx context.Context, outTradeNo string) (*easyPayQu
 	}, nil
 }
 
+// EZFPY's /api/findorder is a public lookup, not the merchant-authenticated
+// api.php protocol. The live endpoint uses type=2 for out_trade_no and type=1
+// for trade_no, the reverse of the labels in https://ezfpy.cn/doc/findorder.
+func (e *EasyPay) queryEZFPYOrder(ctx context.Context, outTradeNo string) (*easyPayQueryResult, error) {
+	body, status, err := e.postRaw(ctx, e.apiBase()+"/api/findorder", map[string]string{
+		"order_no": outTradeNo, "type": "2",
+	})
+	if err != nil {
+		return nil, fmt.Errorf("ezfpy query: %w", err)
+	}
+	if status < http.StatusOK || status >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("ezfpy query /api/findorder: HTTP %d", status)
+	}
+	// Do not log the response: it includes the full checkout return URL.
+	var resp struct {
+		Code json.Number `json:"code"`
+		Data struct {
+			OutTradeNo string          `json:"out_trade_no"`
+			TradeNo    string          `json:"trade_no"`
+			Money      json.RawMessage `json:"money"`
+			Status     json.RawMessage `json:"status"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("ezfpy parse /api/findorder (HTTP %d): %w", status, err)
+	}
+	if resp.Code != "200" {
+		return nil, fmt.Errorf("ezfpy query failed: code %s", resp.Code)
+	}
+	if outTradeNo == "" || resp.Data.OutTradeNo != outTradeNo {
+		return nil, errors.New("ezfpy query out_trade_no mismatch")
+	}
+	result := &easyPayQueryResult{
+		status:       payment.ProviderStatusPending,
+		tradeNo:      strings.TrimSpace(resp.Data.TradeNo),
+		money:        easyPayJSONScalar(resp.Data.Money),
+		publicLookup: true,
+	}
+	if easyPayJSONScalar(resp.Data.Status) == "1" {
+		amount, err := strconv.ParseFloat(result.money, 64)
+		if err != nil || amount <= 0 || math.IsNaN(amount) || math.IsInf(amount, 0) || result.tradeNo == "" {
+			return nil, errors.New("ezfpy query invalid paid amount or trade_no")
+		}
+		result.status = payment.ProviderStatusPaid
+	}
+	return result, nil
+}
+
 // ConfirmNotification checks a verified success notification against the
 // upstream order before it is fulfilled, so crediting follows the gateway's
 // own order state (paid, amount, trade_no). The query is sent to this
@@ -424,6 +487,9 @@ func (e *EasyPay) ConfirmNotification(ctx context.Context, n *payment.PaymentNot
 	}
 	if result.status != payment.ProviderStatusPaid {
 		return fmt.Errorf("easypay confirm: upstream reports order %s as not paid", n.OrderID)
+	}
+	if result.publicLookup && n.TradeNo == "" {
+		return errors.New("easypay confirm: missing signed trade_no for public lookup")
 	}
 	queriedAmount, err := strconv.ParseFloat(result.money, 64)
 	if err != nil || math.Abs(queriedAmount-n.Amount) > easypayAmountTolerance {

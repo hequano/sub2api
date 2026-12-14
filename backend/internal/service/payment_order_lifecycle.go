@@ -2,11 +2,15 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"strconv"
 	"strings"
 	"time"
+
+	"entgo.io/ent/dialect/sql"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/paymentauditlog"
@@ -31,6 +35,8 @@ const (
 	checkPaidResultQueryFailed = "query_failed"
 
 	pendingPaymentReconcileLimit = 20
+	closedPaymentReconcileLimit  = 5
+	closedPaymentReconcileWindow = 7 * 24 * time.Hour
 
 	// paymentExpiryQueryRetryWindow bounds how long the expiry job keeps a
 	// timed-out order pending while the upstream status query keeps failing.
@@ -40,7 +46,8 @@ const (
 )
 
 type checkPaidOptions struct {
-	cancelIfUnpaid bool
+	cancelIfUnpaid              bool
+	requireVerifiedNotification bool
 }
 
 func (s *PaymentService) checkCancelRateLimit(ctx context.Context, userID int64, cfg *PaymentConfig) error {
@@ -194,6 +201,11 @@ func (s *PaymentService) checkPaidWithOptions(ctx context.Context, o *dbent.Paym
 			}
 			resp = retriedResp
 		}
+		if (resp.RequiresTradeNoMatch || opts.requireVerifiedNotification) &&
+			!s.matchesPaymentTrade(ctx, o, prov.ProviderKey(), resp, opts.requireVerifiedNotification) {
+			slog.Warn("payment lookup lacks matching verified trade", "orderID", o.ID)
+			return checkPaidResultQueryFailed
+		}
 		notificationTradeNo := o.PaymentTradeNo
 		if upstreamTradeNo := strings.TrimSpace(resp.TradeNo); paymentOrderShouldPersistUpstreamTradeNo(queryRef, upstreamTradeNo, notificationTradeNo) {
 			if _, updateErr := s.entClient.PaymentOrder.Update().
@@ -221,6 +233,37 @@ func (s *PaymentService) checkPaidWithOptions(ctx context.Context, o *dbent.Paym
 		finishProviderCall()
 	}
 	return ""
+}
+
+func (s *PaymentService) matchesPaymentTrade(ctx context.Context, o *dbent.PaymentOrder, providerKey string, resp *payment.QueryOrderResponse, requireNotification bool) bool {
+	if resp.TradeNo == "" || math.Abs(resp.Amount-o.PayAmount) > paymentAmountToleranceForCurrency(PaymentOrderCurrency(o)) {
+		return false
+	}
+	if o.PaymentTradeNo != "" {
+		if o.PaymentTradeNo != resp.TradeNo {
+			return false
+		}
+		if !requireNotification {
+			return true
+		}
+	}
+	// Hosted checkout has no trade number at creation. A previous verified
+	// callback may have failed only at the upstream confirmation step. Its
+	// audit record binds this order to the signed trade number and amount.
+	entry, err := s.entClient.PaymentAuditLog.Query().Where(
+		paymentauditlog.OrderIDEQ(strconv.FormatInt(o.ID, 10)),
+		paymentauditlog.ActionEQ("PAYMENT_UPSTREAM_UNCONFIRMED"),
+		paymentauditlog.OperatorEQ(providerKey),
+	).Only(ctx)
+	if err != nil {
+		return false
+	}
+	var signed struct {
+		TradeNo string  `json:"tradeNo"`
+		Amount  float64 `json:"amount"`
+	}
+	return json.Unmarshal([]byte(entry.Detail), &signed) == nil &&
+		signed.TradeNo == resp.TradeNo && signed.Amount == resp.Amount
 }
 
 func requeryPaidOrderOnce(ctx context.Context, prov payment.Provider, queryRef string) (*payment.QueryOrderResponse, bool) {
@@ -346,6 +389,30 @@ func (s *PaymentService) ReconcilePendingPaymentOrders(ctx context.Context) (int
 	recovered := 0
 	for _, order := range orders {
 		if s.reconcilePaid(ctx, order) == checkPaidResultAlreadyPaid {
+			recovered++
+		}
+	}
+	// A verified success callback can precede local cancellation or expiry.
+	// Keep these retries bounded and separate so they cannot crowd out pending
+	// orders. Ordinary cancellations without a verified callback stay closed.
+	closed, err := s.entClient.PaymentOrder.Query().Where(
+		paymentorder.StatusIn(OrderStatusCancelled, OrderStatusExpired),
+		paymentorder.CreatedAtGTE(now.Add(-closedPaymentReconcileWindow)),
+		func(s *sql.Selector) {
+			// Audit order_id is text while the payment order primary key is numeric.
+			a := sql.Dialect(s.Dialect()).Table(paymentauditlog.Table)
+			s.Where(sql.Exists(sql.Select(a.C(paymentauditlog.FieldID)).From(a).Where(sql.And(
+				sql.ExprP(a.C(paymentauditlog.FieldOrderID)+" = CAST("+s.C(paymentorder.FieldID)+" AS TEXT)"),
+				sql.EQ(a.C(paymentauditlog.FieldAction), "PAYMENT_UPSTREAM_UNCONFIRMED"),
+				sql.EQ(a.C(paymentauditlog.FieldOperator), payment.TypeEasyPay),
+			))))
+		},
+	).Order(dbent.Desc(paymentorder.FieldCreatedAt)).Limit(closedPaymentReconcileLimit).All(ctx)
+	if err != nil {
+		return recovered, fmt.Errorf("query unconfirmed closed payment orders: %w", err)
+	}
+	for _, order := range closed {
+		if s.checkPaidWithOptions(ctx, order, checkPaidOptions{requireVerifiedNotification: true}) == checkPaidResultAlreadyPaid {
 			recovered++
 		}
 	}
