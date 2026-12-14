@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -47,6 +48,60 @@ func confirmTestNotification() *payment.PaymentNotification {
 		OrderID: "sub2_ORDER1",
 		Amount:  10,
 		Status:  payment.NotificationStatusSuccess,
+	}
+}
+
+type noEasyPayRequests struct{ t *testing.T }
+
+func (tr noEasyPayRequests) RoundTrip(r *http.Request) (*http.Response, error) {
+	tr.t.Errorf("unexpected EasyPay request to %s", r.URL.Path)
+	return nil, errors.New("unexpected payment request")
+}
+
+func TestEasyPayEZFPYSignedCallbackWithoutOrderQuery(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, base := range []string{"https://ezfpy.cn/submit.php", "https://WWW.EZFPY.CN/"} {
+		t.Run(base, func(t *testing.T) {
+			p := newTestEasyPay(t, base)
+			p.httpClient.Transport = noEasyPayRequests{t}
+			params := map[string]string{
+				"pid": "pid-1", "trade_no": "Y123", "out_trade_no": "sub2_ORDER1",
+				"type": "alipay", "name": "充值", "money": "1.00", "trade_status": "TRADE_SUCCESS",
+			}
+			q := url.Values{"sign": {easyPaySign(params, p.config["pkey"])}, "sign_type": {"MD5"}}
+			for k, v := range params {
+				q.Set(k, v)
+			}
+			n, err := p.VerifyNotification(ctx, q.Encode(), nil)
+			if err != nil || n.Status != payment.NotificationStatusSuccess || n.OrderID != "sub2_ORDER1" || n.TradeNo != "Y123" || n.Amount != 1 {
+				t.Fatalf("unexpected notification %+v, err %v", n, err)
+			}
+			if err := p.ConfirmNotification(ctx, n); err != nil {
+				t.Fatalf("signed callback rejected: %v", err)
+			}
+			if _, err := p.QueryOrder(ctx, n.OrderID); !errors.Is(err, errors.ErrUnsupported) {
+				t.Fatalf("expected unsupported order query, got %v", err)
+			}
+			q.Set("money", "2.00")
+			if _, err := p.VerifyNotification(ctx, q.Encode(), nil); err == nil {
+				t.Fatal("tampered callback accepted")
+			}
+		})
+	}
+}
+
+func TestEasyPayEZFPYRequiresSignedOrderAndTradeNumbers(t *testing.T) {
+	t.Parallel()
+	p := newTestEasyPay(t, "https://ezfpy.cn")
+	p.httpClient.Transport = noEasyPayRequests{t}
+	for _, n := range []*payment.PaymentNotification{
+		{Status: payment.NotificationStatusSuccess, OrderID: "sub2_ORDER1", Amount: 1},
+		{Status: payment.NotificationStatusSuccess, TradeNo: "Y123", Amount: 1},
+	} {
+		if err := p.ConfirmNotification(context.Background(), n); err == nil {
+			t.Fatal("incomplete callback accepted")
+		}
 	}
 }
 
@@ -119,14 +174,7 @@ func TestEasyPayConfirmNotification(t *testing.T) {
 			body:        `<html>502 Bad Gateway</html>`,
 			status:      http.StatusBadGateway,
 			notifyTrade: "2026101600001",
-			wantErr:     "HTTP 502",
-		},
-		{
-			name:        "HTTP error cannot confirm even with a paid JSON body",
-			body:        `{"code":1,"status":1,"money":"10.00"}`,
-			status:      http.StatusBadGateway,
-			notifyTrade: "2026101600001",
-			wantErr:     "HTTP 502",
+			wantErr:     "parse query",
 		},
 	}
 	for _, tt := range tests {

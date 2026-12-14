@@ -168,9 +168,6 @@ type QueryOrderResponse struct {
 	Amount   float64 // 按服务商返回币种解释的金额
 	PaidAt   string  // RFC3339 timestamp or empty
 	Metadata map[string]string
-	// Public lookups cannot establish the merchant's identity. Require a
-	// trade number from order creation or a verified notification.
-	RequiresTradeNoMatch bool
 }
 
 // PaymentNotification is the parsed result of a webhook/notify callback.

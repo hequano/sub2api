@@ -2,68 +2,13 @@ package provider
 
 import (
 	"context"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 )
-
-type ezfpyTransport func(*http.Request) (*http.Response, error)
-
-func (f ezfpyTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-func TestEasyPayEZFPYLookup(t *testing.T) {
-	t.Parallel()
-	const paid = `{"code":200,"msg":"获取成功!","data":{"type":"alipay","trade_no":"Y123","out_trade_no":"sub2_ORDER1","money":"1.00","status":1}}`
-	for _, tt := range []struct {
-		name, body, signedTrade, wantErr string
-	}{
-		{"paid", paid, "Y123", ""},
-		{"string status", `{"code":"200","data":{"trade_no":"Y123","out_trade_no":"sub2_ORDER1","money":1,"status":"1"}}`, "Y123", ""},
-		{"missing signed trade", paid, "", "missing signed trade_no"},
-		{"wrong trade", paid, "other", "trade_no mismatch"},
-		{"wrong order", strings.Replace(paid, "sub2_ORDER1", "other", 1), "Y123", "out_trade_no mismatch"},
-		{"wrong amount", strings.Replace(paid, "1.00", "2.00", 1), "Y123", "amount mismatch"},
-		{"invalid amount", strings.Replace(paid, "1.00", "NaN", 1), "Y123", "invalid paid amount"},
-		{"no gateway trade", strings.Replace(paid, "Y123", "", 1), "Y123", "trade_no"},
-		{"pending", strings.Replace(paid, `"status":1`, `"status":0`, 1), "Y123", "not paid"},
-		{"unsuccessful code", strings.Replace(paid, "200", "201", 1), "Y123", "code 201"},
-		{"error page", "<html>secret</html>", "Y123", "parse /api/findorder"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			p := newTestEasyPay(t, "https://ezfpy.cn/submit.php")
-			p.httpClient.Transport = ezfpyTransport(func(r *http.Request) (*http.Response, error) {
-				if r.Method != http.MethodPost || r.URL.String() != "https://ezfpy.cn/api/findorder" {
-					t.Fatal("expected POST /api/findorder without query parameters")
-				}
-				if err := r.ParseForm(); err != nil || r.PostForm.Encode() != "order_no=sub2_ORDER1&type=2" {
-					t.Fatal("lookup must send only the merchant order number and type=2")
-				}
-				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(tt.body))}, nil
-			})
-			n := confirmTestNotification()
-			n.Amount, n.TradeNo = 1, tt.signedTrade
-			err := p.ConfirmNotification(context.Background(), n)
-			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) || strings.Contains(err.Error(), "secret") {
-					t.Fatalf("want error containing %q, got %v", tt.wantErr, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			result, err := p.QueryOrder(context.Background(), n.OrderID)
-			if err != nil || !result.RequiresTradeNoMatch || result.TradeNo != "Y123" || result.Amount != 1 || result.Status != payment.ProviderStatusPaid {
-				t.Fatalf("unexpected lookup result %+v, err %v", result, err)
-			}
-		})
-	}
-}
 
 func TestEasyPayQueryOrderStatusMapping(t *testing.T) {
 	t.Parallel()
