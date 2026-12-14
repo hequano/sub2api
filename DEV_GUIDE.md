@@ -47,7 +47,8 @@ npm install -g pnpm
 
 | Workflow | 触发条件 | 检查内容 |
 |----------|----------|----------|
-| **backend-ci.yml** | push, pull_request | 单元测试 + 集成测试 + golangci-lint v2.13 |
+| **docker-build.yml** | 推送到 `custom` 或 `codex/custom-rebuild`，或手动触发 | 编译前后端并推送 Docker 镜像到 GHCR |
+| **backend-ci.yml** | 仅 `workflow_dispatch` | 部署脚本检查、前后端测试、golangci-lint 和发布工具测试 |
 | **security-scan.yml** | push, pull_request, 每周一 | govulncheck + gosec + pnpm audit |
 | **release.yml** | tag `v*` | 构建发布（PR 不触发） |
 
